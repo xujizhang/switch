@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<title>用卡开关</title>
+<style>
+  :root { --red: #d92d20; --red-press: #b42318; --ink: #1d1d1f; --mute: #6b6b70; --ok: #12805c; --warn: #b54708; --bg: #ffffff; --line: #e6e6ea; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.6 -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
+  main { max-width: 560px; margin: 0 auto; padding: max(28px, env(safe-area-inset-top)) 20px max(28px, env(safe-area-inset-bottom)); }
+  h1 { font-size: clamp(34px, 10vw, 52px); line-height: 1.2; margin: 18px 0 10px; letter-spacing: 0.02em; }
+  .sub { color: var(--mute); margin: 0 0 26px; }
+  #state { display: flex; gap: 8px; align-items: baseline; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; margin-bottom: 22px; font-size: 15px; }
+  #dot { width: 10px; height: 10px; border-radius: 50%; background: #c7c7cc; flex: none; transform: translateY(1px); }
+  #dot.ok { background: var(--ok); } #dot.warn { background: var(--warn); }
+  button#go { display: block; width: 100%; min-height: 96px; border: 0; border-radius: 18px; background: var(--red); color: #fff;
+              font-size: clamp(24px, 7vw, 32px); font-weight: 700; letter-spacing: 0.04em; cursor: pointer; box-shadow: 0 6px 18px rgba(217,45,32,.28); }
+  button#go:active { background: var(--red-press); }
+  button#go.armed { background: #7a1610; }
+  button#go:disabled { background: #e7a29c; box-shadow: none; cursor: default; }
+  #log { margin: 22px 0 0; padding: 0; list-style: none; }
+  #log li { padding: 8px 0; border-top: 1px solid var(--line); }
+  #log li.bad { color: var(--red-press); font-weight: 600; }
+  #log li.good { color: var(--ok); font-weight: 600; }
+  .foot { margin-top: 30px; font-size: 14px; color: var(--mute); }
+  .foot a { color: var(--mute); }
+</style>
+</head>
+<body>
+<main>
+  <h1>不允许徐吉额外用卡</h1>
+  <p class="sub">点一下：徐吉在公司集群上的主业务用卡马上降到 0，在跑的任务先保存进度再停，把卡还回去。要恢复由徐吉自己调回来。</p>
+  <div id="state"><span id="dot"></span><span id="stxt">正在连接……</span></div>
+  <button id="go" disabled>不允许额外用卡</button>
+  <ul id="log"></ul>
+  <p class="foot"><a href="#" id="test">测试连接（不改任何东西）</a></p>
+</main>
+<script>
+'use strict';
+// 和 B 上的 _rig/bin/leaderbtn.py 同一套：钥匙只在链接 # 后面；主题由钥匙算出；指令、回执、心跳都用钥匙签名。
+const NTFY = 'https://ntfy.sh';
+const MQ_URL = 'wss://broker.emqx.io:8084/mqtt';
+const enc = new TextEncoder(), dec = new TextDecoder();
+const hex = b => Array.from(new Uint8Array(b), x => x.toString(16).padStart(2, '0')).join('');
+const unhex = h => new Uint8Array(h.match(/../g).map(x => parseInt(x, 16)));
+const rand = n => hex(crypto.getRandomValues(new Uint8Array(n)));
+const cat = (...a) => { const o = new Uint8Array(a.reduce((s, x) => s + x.length, 0)); let i = 0; for (const x of a) { o.set(x, i); i += x.length; } return o; };
+const mstr = s => { const b = enc.encode(s); return cat(new Uint8Array([b.length >> 8, b.length & 255]), b); };
+const rlen = n => { const o = []; do { let b = n % 128; n = Math.floor(n / 128); if (n) b |= 128; o.push(b); } while (n); return new Uint8Array(o); };
+const $ = id => document.getElementById(id);
+
+let KEY = '', HK = null;
+const T = {};
+
+async function setup() {
+  const m = location.hash.match(/k=([0-9a-f]{64})/) || location.search.match(/k=([0-9a-f]{64})/);
+  if (m) { KEY = m[1]; try { localStorage.setItem('rgk', KEY); } catch (e) {} }
+  else { try { KEY = localStorage.getItem('rgk') || ''; } catch (e) {} }
+  if (!/^[0-9a-f]{64}$/.test(KEY) || !window.crypto || !crypto.subtle) return false;
+  HK = await crypto.subtle.importKey('raw', unhex(KEY), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  for (const lab of ['cmd', 'ack', 'hb']) T[lab] = hex(await crypto.subtle.digest('SHA-256', enc.encode(lab + '|' + KEY))).slice(0, 24);
+  return true;
+}
+const sig = async s => hex(await crypto.subtle.sign('HMAC', HK, enc.encode(s)));
+const ackOk = async m => typeof m.sig === 'string' && m.sig === await sig(`ack|${m.re}|${m.kind}|${m.ts}|${m.main}|${m.main_used}|${m.txt}`);
+const hbOk = async m => typeof m.sig === 'string' && m.sig === await sig(`hb|${m.ts}|${m.main}|${m.main_used}|${m.share}`);
+
+// ── MQTT 3.1.1 over WebSocket（只用到连、订、发、心跳）──
+class MQ {
+  constructor(onMsg) { this.onMsg = onMsg; this.ws = null; this.buf = new Uint8Array(0); this.pid = 0; this.ok = false; this.wait = {}; this.timer = null; }
+  send(h, body) { this.ws.send(cat(new Uint8Array([h]), rlen(body.length), body)); }
+  connect(subs) {
+    return new Promise((res, rej) => {
+      let done = false;
+      const ws = new WebSocket(MQ_URL, 'mqtt');
+      ws.binaryType = 'arraybuffer'; this.ws = ws; this.buf = new Uint8Array(0);
+      const to = setTimeout(() => { if (!done) { done = true; rej(new Error('超时')); try { ws.close(); } catch (e) {} } }, 15000);
+      ws.onopen = () => this.send(0x10, cat(mstr('MQTT'), new Uint8Array([4, 2, 0, 60]), mstr('rgp-' + rand(6))));
+      ws.onmessage = ev => this.feed(new Uint8Array(ev.data), () => {
+        for (const t of subs) { this.pid = this.pid % 65535 + 1; this.send(0x82, cat(new Uint8Array([this.pid >> 8, this.pid & 255]), mstr(t), new Uint8Array([0]))); }
+        this.ok = true; clearInterval(this.timer); this.timer = setInterval(() => { try { this.send(0xC0, new Uint8Array(0)); } catch (e) {} }, 30000);
+        if (!done) { done = true; clearTimeout(to); res(); }
+      });
+      ws.onclose = () => { this.ok = false; clearInterval(this.timer); if (!done) { done = true; clearTimeout(to); rej(new Error('断开')); } };
+      ws.onerror = () => {};
+    });
+  }
+  feed(chunk, onConn) {
+    this.buf = cat(this.buf, chunk);
+    for (;;) {
+      if (this.buf.length < 2) return;
+      let mult = 1, n = 0, i = 1, b;
+      do { if (i >= this.buf.length) return; b = this.buf[i++]; n += (b & 127) * mult; mult *= 128; } while (b & 128);
+      if (this.buf.length < i + n) return;
+      const h = this.buf[0], body = this.buf.slice(i, i + n);
+      this.buf = this.buf.slice(i + n);
+      const kind = h >> 4;
+      if (kind === 2) { if (body[1] === 0) onConn(); }
+      else if (kind === 3) {
+        const qos = (h >> 1) & 3, tl = (body[0] << 8) | body[1];
+        const topic = dec.decode(body.slice(2, 2 + tl)); let j = 2 + tl;
+        if (qos) { this.send(0x40, body.slice(j, j + 2)); j += 2; }
+        this.onMsg(topic, dec.decode(body.slice(j)));
+      } else if (kind === 4) { const p = (body[0] << 8) | body[1]; if (this.wait[p]) { this.wait[p](); delete this.wait[p]; } }
+    }
+  }
+  publish(topic, text) {       // QoS 1：中转收下了才算发出
+    return new Promise((res, rej) => {
+      if (!this.ok) return rej(new Error('没连上'));
+      this.pid = this.pid % 65535 + 1; const p = this.pid;
+      this.wait[p] = res; setTimeout(() => { if (this.wait[p]) { delete this.wait[p]; rej(new Error('超时')); } }, 10000);
+      this.send(0x32, cat(mstr(topic), new Uint8Array([p >> 8, p & 255]), enc.encode(text)));
+    });
+  }
+}
+
+// ── 状态：心跳和回执 ──
+let lastHb = null;                         // 最新一条验过签名的心跳
+const seenAck = new Set(), ackWaiters = [];
+async function onPayload(text, via) {
+  let m; try { m = JSON.parse(text); } catch (e) { return; }
+  if (m.kind === 'hb') { if (await hbOk(m) && (!lastHb || m.ts > lastHb.ts)) { lastHb = m; showState(); } return; }
+  if (m.re && await ackOk(m)) {
+    const id = `${m.re}|${m.kind}|${m.ts}`;
+    if (seenAck.has(id)) return; seenAck.add(id);
+    for (const w of ackWaiters) w(m, via);
+  }
+}
+const mq = new MQ((topic, text) => onPayload(text, 'MQTT'));
+async function mqLoop() {
+  for (let back = 3000; ; back = Math.min(back * 2, 60000)) {
+    try { await mq.connect(['rg/' + T.ack, 'rg/' + T.hb]); back = 3000; showState();
+          await new Promise(r => { const t = setInterval(() => { if (!mq.ok) { clearInterval(t); r(); } }, 2000); }); }
+    catch (e) {}
+    showState(); await new Promise(r => setTimeout(r, back));
+  }
+}
+async function ntfyPoll(lab, since) {
+  try {
+    const r = await fetch(`${NTFY}/rg${T[lab]}/json?poll=1&since=${since}`, { cache: 'no-store' });
+    for (const line of (await r.text()).split('\n')) {
+      if (!line.trim()) continue;
+      try { const ev = JSON.parse(line); if (ev.event === 'message') await onPayload(ev.message, 'ntfy'); } catch (e) {}
+    }
+    return true;
+  } catch (e) { return false; }
+}
+function ago(ms) { const s = Math.max(0, Math.round((Date.now() - ms) / 1000)); return s < 90 ? `${s} 秒前` : `${Math.round(s / 60)} 分钟前`; }
+function showState() {
+  const d = $('dot'), t = $('stxt');
+  if (!KEY) return;
+  const fresh = lastHb && Date.now() - lastHb.ts < (lastHb.via === 'mqtt' ? 4 : 20) * 60000;
+  if (fresh) {
+    d.className = 'ok';
+    t.textContent = `连接正常（${ago(lastHb.ts)}确认）· 主业务用卡 ${lastHb.main} 张，在用 ${lastHb.main_used} 张`;
+  } else if (lastHb) {
+    d.className = 'warn'; t.textContent = `暂时联系不上（上次确认 ${ago(lastHb.ts)}）：点了也会发出去，接通后执行`;
+  } else { d.className = 'warn'; t.textContent = mq.ok ? '中转已连上，还没收到心跳……' : '正在连接中转……'; }
+}
+
+function log(txt, cls) { const li = document.createElement('li'); li.textContent = txt; if (cls) li.className = cls; $('log').appendChild(li); return li; }
+
+async function send(cmd, only) {
+  const ts = Date.now(), n = rand(8);
+  const payload = JSON.stringify({ v: 1, cmd, ts, n, sig: await sig(`${cmd}|${ts}|${n}`) });
+  const tries = [];
+  if (only !== 'MQTT') tries.push(fetch(`${NTFY}/rg${T.cmd}`, { method: 'POST', body: payload }).then(r => { if (!r.ok) throw 0; return 'ntfy'; }));
+  if (only !== 'ntfy') tries.push(mq.publish('rg/' + T.cmd, payload).then(() => 'MQTT'));
+  const rs = await Promise.allSettled(tries);
+  return { n, ts, sent: rs.filter(r => r.status === 'fulfilled').map(r => r.value) };
+}
+function watchAcks(n, since, onAck) {
+  const w = (m, via) => { if (m.re === n) onAck(m, via); };
+  ackWaiters.push(w);
+  const t = setInterval(() => ntfyPoll('ack', since), 3000);
+  return () => { clearInterval(t); ackWaiters.splice(ackWaiters.indexOf(w), 1); };
+}
+
+let armed = null;
+async function stop() {
+  const b = $('go');
+  if (!armed) { b.classList.add('armed'); b.textContent = '再点一次确认'; armed = setTimeout(() => { armed = null; b.classList.remove('armed'); b.textContent = '不允许额外用卡'; }, 6000); return; }
+  clearTimeout(armed); armed = null; b.classList.remove('armed'); b.disabled = true; b.textContent = '已发出';
+  $('log').innerHTML = '';
+  const { n, ts, sent } = await send('stop');
+  if (!sent.length) { log('两条线路都没发出去：网络不通。请检查网络后再点，或直接联系徐吉。', 'bad'); b.disabled = false; b.textContent = '不允许额外用卡'; return; }
+  log(`已发出（经 ${sent.join('、')}），等确认……`);
+  let gotAny = false;
+  const quit = watchAcks(n, Math.floor(ts / 1000) - 5, m => {
+    gotAny = true;
+    log(m.txt, m.kind === 'final' || m.kind === 'done' ? 'good' : (m.kind === 'err' || m.kind === 'skip' ? 'bad' : ''));
+    if (m.kind === 'final' || m.kind === 'err' || m.kind === 'skip') { quit(); b.disabled = false; b.textContent = '不允许额外用卡'; }
+  });
+  setTimeout(() => { if (!gotAny) log('两分钟没收到确认：可能网络不通。请直接打电话或发微信告诉徐吉。', 'bad'); }, 120000);
+  setTimeout(() => { quit(); b.disabled = false; b.textContent = '不允许额外用卡'; }, 25 * 60000);
+}
+async function test(ev) {
+  ev.preventDefault();
+  $('log').innerHTML = '';
+  const row = { ntfy: log('ntfy 线路：测试中……'), MQTT: log('MQTT 线路：测试中……') };
+  for (const via of ['ntfy', 'MQTT']) {
+    const { n, ts, sent } = await send('ping', via);
+    if (!sent.length) { row[via].textContent = `${via} 线路：发不出去`; row[via].className = 'bad'; continue; }
+    let ok = false;
+    const quit = watchAcks(n, Math.floor(ts / 1000) - 5, m => {
+      if (m.kind !== 'pong' || ok) return; ok = true; quit();
+      row[via].textContent = `${via} 线路：通（${((Date.now() - ts) / 1000).toFixed(1)} 秒）`; row[via].className = 'good';
+    });
+    setTimeout(() => { if (!ok) { quit(); row[via].textContent = `${via} 线路：60 秒没回音`; row[via].className = 'bad'; } }, 60000);
+  }
+}
+
+(async () => {
+  if (!await setup()) {
+    $('stxt').textContent = '链接不完整：请用徐吉发给你的完整链接打开（第一次打开以后，这个浏览器会记住）';
+    $('dot').className = 'warn'; return;
+  }
+  $('go').disabled = false;
+  $('go').addEventListener('click', stop);
+  $('test').addEventListener('click', test);
+  mqLoop();
+  ntfyPoll('hb', '30m');
+  setInterval(() => ntfyPoll('hb', '30m'), 60000);
+  setInterval(showState, 15000);
+})();
+</script>
+</body>
+</html>
