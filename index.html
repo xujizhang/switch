@@ -25,11 +25,17 @@
   #log li.bad { color: var(--red-press); font-weight: 600; }
   #log li.good { color: var(--ok); font-weight: 600; }
   .foot { margin-top: 30px; font-size: 14px; color: var(--mute); }
+  #nodes { margin: 4px 0 22px; }
+  #nodes .bad { border: 2px solid #f79009; background: #fffaeb; border-radius: 14px; padding: 14px 16px; margin-bottom: 10px; }
+  #nodes .bad b { display: block; font-size: clamp(28px, 8.5vw, 42px); line-height: 1.2; color: #b54708; }
+  #nodes .bad span { display: block; margin-top: 4px; color: #6b4a1f; font-size: 15px; }
+  #nodes .fine { color: var(--ok); font-size: 15px; }
   .foot a { color: var(--mute); }
 </style>
 </head>
 <body>
 <main>
+  <div id="nodes" hidden></div>
   <h1>不允许徐吉额外用卡</h1>
   <p class="sub">点一下：徐吉在公司集群上的主业务用卡马上降到 0，在跑的任务立刻停，一两分钟内把卡还回去。要恢复由徐吉自己调回来。</p>
   <div id="state"><span id="dot"></span><span id="stxt">正在连接……</span></div>
@@ -65,7 +71,8 @@ async function setup() {
 }
 const sig = async s => hex(await crypto.subtle.sign('HMAC', HK, enc.encode(s)));
 const ackOk = async m => typeof m.sig === 'string' && m.sig === await sig(`ack|${m.re}|${m.kind}|${m.ts}|${m.main}|${m.main_used}|${m.txt}`);
-const hbOk = async m => typeof m.sig === 'string' && m.sig === await sig(`hb|${m.ts}|${m.main}|${m.main_used}|${m.share}`);
+const downSig = ds => (Array.isArray(ds) ? ds : []).map(d => `${d.n},${d.st},${d.since}`).join(';');
+const hbOk = async m => typeof m.sig === 'string' && m.sig === await sig(`hb|${m.ts}|${m.main}|${m.main_used}|${m.share}|${downSig(m.down)}`);
 
 // ── MQTT 3.1.1 over WebSocket（只用到连、订、发、心跳）──
 class MQ {
@@ -148,9 +155,26 @@ async function ntfyPoll(lab, since) {
   } catch (e) { return false; }
 }
 function ago(ms) { const s = Math.max(0, Math.round((Date.now() - ms) / 1000)); return s < 90 ? `${s} 秒前` : `${Math.round(s / 60)} 分钟前`; }
+function hm(sec) { const d = new Date(sec * 1000), p = x => String(x).padStart(2, '0'); return `${d.getMonth() + 1}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; }
+function dur(sec) { const m = Math.max(0, Math.round((Date.now() / 1000 - sec) / 60)); return m < 60 ? `${m} 分钟` : `${Math.floor(m / 60)} 小时 ${m % 60} 分钟`; }
+function showNodes() {      // 公司集群停用的节点（人 12-07 晚：大字、动态，方便 leader 修）；节点只有编号，B 每分钟报一次
+  const box = $('nodes');
+  if (!lastHb || !Array.isArray(lastHb.down)) { box.hidden = true; return; }
+  box.innerHTML = '';
+  if (!lastHb.down.length) { const p = document.createElement('div'); p.className = 'fine'; p.textContent = '公司集群各节点都正常'; box.appendChild(p); }
+  for (const d of lastHb.down) {
+    const div = document.createElement('div'), b = document.createElement('b'), sp = document.createElement('span');
+    div.className = 'bad';
+    b.textContent = `集群${String(d.n).replace(/^节点/, '节点 ')} 停用了`;
+    sp.textContent = `Slurm 状态：${d.st} · B 从 ${hm(d.since)} 起看到，已 ${dur(d.since)}`;
+    div.appendChild(b); div.appendChild(sp); box.appendChild(div);
+  }
+  box.hidden = false;
+}
 function showState() {
   const d = $('dot'), t = $('stxt');
   if (!KEY) return;
+  showNodes();
   const fresh = lastHb && Date.now() - lastHb.ts < (lastHb.via === 'mqtt' ? 4 : 20) * 60000;
   if (fresh) {
     d.className = 'ok';
@@ -174,7 +198,7 @@ async function send(cmd, only) {
 function watchAcks(n, since, onAck) {
   const w = (m, via) => { if (m.re === n) onAck(m, via); };
   ackWaiters.push(w);
-  const t = setInterval(() => ntfyPoll('ack', since), 3000);
+  const t = setInterval(() => ntfyPoll('ack', since), 6000);     // ntfy.sh 每个地址长期每 5 秒一次请求，别超
   return () => { clearInterval(t); ackWaiters.splice(ackWaiters.indexOf(w), 1); };
 }
 
